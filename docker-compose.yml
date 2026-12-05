@@ -1,0 +1,31 @@
+services:
+  wa-web:
+    image: lscr.io/linuxserver/chromium:latest
+    container_name: wa-web
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      TZ: "Asia/Jakarta"
+      # Tanpa CUSTOM_USER/PASSWORD = tanpa basic auth, sesuai permintaan.
+      # Siapa pun yang tahu URL tunnel langsung masuk ke desktop container.
+      # WebSocket adalah transport default dan satu-satunya yang lewat reverse
+      # proxy tanpa buka port UDP. Dipatok eksplisit biar nggak berubah kalau
+      # upstream ganti default.
+      SELKIES_MODE: "websockets"
+      # Panel Files Selkies nge-browse folder ini. Default-nya ~/Desktop,
+      # padahal Chromium download ke ~/Downloads — diarahkan ke sana biar
+      # file hasil download dari WA Web langsung muncul di panel.
+      FILE_MANAGER_PATH: "/config/Downloads"
+      SELKIES_FILE_TRANSFERS: "upload,download"
+      CHROME_CLI: "https://web.whatsapp.com"
+    volumes:
+      # Profil Chromium + sesi WhatsApp. Hilang = scan QR ulang.
+      - ./config:/config
+    ports:
+      # Loopback: akses lewat SSH tunnel, localhost = secure context.
+      - "127.0.0.1:3000:3000"
+      # HTTPS self-signed, hanya di interface WireGuard. Bisa langsung
+      # dibuka dari peer WG tanpa tunnel.
+      - "${WG_IP:-127.0.0.1}:3001:3001"
+    shm_size: "1gb"
+    restart: unless-stopped

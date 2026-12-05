@@ -1,0 +1,12 @@
+# Secret lokal — jangan pernah masuk repo
+.env
+TUNNEL_URL.txt
+
+# Profil Chromium + sesi WhatsApp Web (login, cookie, IndexedDB).
+# Ini yang bikin nggak perlu scan QR ulang — sekaligus yang paling sensitif.
+config/
+
+# Runtime lain
+*.log
+.DS_Store
+__pycache__/
