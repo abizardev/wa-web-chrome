@@ -1,10 +1,28 @@
 # WhatsApp Web di VPS, diakses dari laptop kentang
 
-Browser Chromium jalan di VPS. Laptop cuma nerima stream, jadi RAM dan CPU
-laptop yang kepakai sepersekian dari buka WA Web lokal.
+Chromium jalan di VPS. Laptop cuma nerima stream video, jadi RAM dan CPU laptop
+yang kepakai sepersekian dari buka WA Web lokal.
 
 Grup, komunitas, channel, story, voice note, kirim file — semuanya jalan,
-karena yang lu buka memang WhatsApp Web asli di dalam Chromium.
+karena yang lu buka memang WhatsApp Web asli di dalam Chromium, bukan
+reimplementasi API.
+
+## Status deploy ini
+
+| | |
+|---|---|
+| URL | `https://wa.lebihbaik.eu.cc` |
+| Lokasi | `/home/uchita/wa-web-vps` |
+| Container | `wa-web` (`restart: unless-stopped`) |
+| Auth | **tidak ada** — sengaja, sesuai permintaan |
+| Origin | `127.0.0.1:3000`, tidak pernah `0.0.0.0` |
+
+Alur: browser laptop → Cloudflare (TLS + WebSocket) → `cloudflared` (systemd,
+user `uchita`) → `127.0.0.1:3000` (nginx di container) → Selkies → labwc +
+Chromium.
+
+Port 443 di VPS ini dipegang proses lain, jadi tunnel keluar dari sisi VPS —
+nggak perlu buka port apa pun di security group. Domain, bukan IP.
 
 ## Spesifikasi VPS
 
@@ -16,167 +34,253 @@ karena yang lu buka memang WhatsApp Web asli di dalam Chromium.
 | OS | Ubuntu 24.04 / Debian 12 | sama |
 | Lokasi | Jakarta / Singapore | sama |
 
-2 GB wajib pakai swap — `bootstrap.sh` bikin 2 GB swap otomatis.
-Jangan pakai VPS 1 GB. Chromium + WA Web aja makan 700 MB–1,2 GB.
+2 GB wajib pakai swap — `bootstrap.sh` bikin 2 GB swap otomatis. Jangan pakai
+VPS 1 GB; Chromium + WA Web aja makan 700 MB–1,2 GB.
 
 Kalau VPS-nya di Eropa/Amerika, latency 180 ms+, ngetik bakal berasa delay.
 
-## 1. Siapkan VPS
+## 1. Prasyarat
 
 ```bash
-scp -r wa-web-vps/ user@IP_VPS:~/
-ssh user@IP_VPS
-sudo bash ~/wa-web-vps/bootstrap.sh
+sudo bash bootstrap.sh
 ```
 
-Cek hasilnya:
+Yang dikerjakan: install Docker + compose plugin, bikin 2 GB swap,
+`vm.swappiness=10`, lalu `chown` folder `config/` ke user yang menjalankan
+`sudo` (bukan root — Chromium di container jalan sebagai `PUID`/`PGID`).
+
+Cek:
 
 ```bash
-docker --version        # harus keluar versi
-swapon --show           # harus ada /swapfile 2G
+docker --version
+swapon --show        # harus ada /swapfile 2G
 ```
 
-## 2. Pasang config
+## 2. Config
 
 ```bash
-sudo mkdir -p /opt/wa-web
-sudo cp ~/wa-web-vps/docker-compose.yml ~/wa-web-vps/.env.example /opt/wa-web/
-cd /opt/wa-web
-sudo cp .env.example .env
-sudo nano .env
+cp .env.example .env
+nano .env
 ```
 
-Ganti `WA_PASS`. Ini login buat UI streaming-nya. Huruf dan angka saja.
+Isinya cuma tiga hal:
+
+```bash
+PUID=1002        # id -u
+PGID=1002        # id -g
+WG_IP=10.77.44.1 # interface WireGuard, port 3001 di-bind ke sini
+```
+
+`PUID`/`PGID` harus sama dengan pemilik folder `config/`, kalau tidak Chromium
+gagal nulis profil dan sesi WhatsApp nggak kesimpen.
+
+Nggak ada `WA_USER`/`WA_PASS`. Panel streaming ini sengaja tanpa login; lihat
+bagian **Keamanan**.
 
 ## 3. Nyalakan
 
 ```bash
-cd /opt/wa-web
-sudo docker compose up -d
-sudo docker logs -f wa-web
+./selkies-patch/build.sh
 ```
 
-Pertama kali: pull image ~400 MB, boot 1–3 menit. Tunggu sampai log berhenti
-di baris yang nyebut nginx/selkies siap. `Ctrl+C` aman, container tetap jalan.
+Script ini ambil file client dari image, mem-patch kecepatan scroll, mengunci
+versinya, lalu `docker compose up -d`. Jangan `docker compose up -d` polos
+sebelum `selkies-patch/` berisi hasil generate — bind-mount-nya nunjuk ke file
+yang harus ada.
 
-Cek container hidup:
+Pertama kali: pull image ~400 MB, boot 1–3 menit.
 
 ```bash
-sudo docker ps --filter name=wa-web
+docker ps --filter name=wa-web     # STATUS harus Up
+docker logs -f wa-web              # Ctrl+C aman, container tetap jalan
 ```
 
-`STATUS` harus `Up`, bukan `Restarting`.
-
-## 4. Akses — pilih satu
-
-### Opsi A: Tailscale (disarankan)
-
-Nggak perlu domain, nggak buka port ke internet, tetap HTTPS valid (dan HTTPS
-itu wajib — WebCodecs nggak jalan di HTTP biasa).
-
-Di VPS:
+Sebelum tunnel dipasang, cek origin langsung:
 
 ```bash
-curl -fsSL https://tailscale.com/install.sh | sh
-sudo tailscale up
-sudo tailscale serve --bg http://127.0.0.1:3000
-tailscale status | head -1
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/   # 200
 ```
 
-Baris terakhir ngasih hostname lu, bentuknya `vps-nama.xxx.ts.net`.
-Buka `https://vps-nama.xxx.ts.net` di Firefox laptop.
+## 4. Tunnel Cloudflare
 
-Syarat: di panel admin Tailscale, HTTPS harus di-enable (DNS → Enable HTTPS).
-Pasang Tailscale juga di laptop dan HP, login akun yang sama.
-
-### Opsi B: Domain + Caddy
-
-Butuh domain. A-record `wa.contoh.com` → IP VPS. Port 80 dan 443 kebuka.
+`cloudflared` di sini binary manual di `/usr/local/bin`, dijalankan systemd
+sebagai user `uchita` (bukan root) supaya file credential nggak perlu dibuka ke
+root.
 
 ```bash
-cd /opt/wa-web
-sudo cp ~/wa-web-vps/Caddyfile ~/wa-web-vps/docker-compose.caddy.yml .
-sudo nano Caddyfile        # ganti wa.contoh.com
-sudo docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
-sudo docker logs -f wa-caddy
+curl -fsSL -o /usr/local/bin/cloudflared \
+  https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+chmod +x /usr/local/bin/cloudflared
+cloudflared tunnel login            # buka URL, pilih zone lebihbaik.eu.cc
+cloudflared tunnel create freepi    # simpan tunnel ID + file .json
 ```
 
-Tunggu sampai Caddy dapat sertifikat (log bilang `certificate obtained`).
-Buka `https://wa.contoh.com`.
+Config di `~/.cloudflared/config.yml`. **File ini dipakai bareng** service lain
+(`freepi`, `code`, `vscode`, `oc`, `android-*`) — tambah satu baris, jangan
+ganti isinya:
 
-Kalau mau auth lapisan luar, ikuti komentar di `Caddyfile`. Hash password:
+```yaml
+tunnel: 4f92a358-7b08-412d-bb93-857db60c083a
+credentials-file: /home/uchita/.cloudflared/4f92a358-7b08-412d-bb93-857db60c083a.json
+
+ingress:
+  - hostname: wa.lebihbaik.eu.cc
+    service: http://127.0.0.1:3000
+  # ... hostname lain ...
+  - service: http_status:404      # wajib paling bawah
+```
+
+Arahkan DNS-nya, lalu jalankan sebagai service:
 
 ```bash
-docker exec -it wa-caddy caddy hash-password --plaintext 'passwordLu'
+cloudflared tunnel route dns --overwrite-dns freepi wa.lebihbaik.eu.cc
+sudo systemctl enable --now cloudflared-freepi
+cloudflared tunnel info freepi
+```
+
+Unit `/etc/systemd/system/cloudflared-freepi.service`:
+
+```ini
+[Unit]
+Description=Cloudflare Tunnel for FreePi bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=uchita
+Group=uchita
+ExecStart=/usr/local/bin/cloudflared --no-autoupdate --config /home/uchita/.cloudflared/config.yml tunnel run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Cek ujung ke ujung:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://wa.lebihbaik.eu.cc/    # 200
 ```
 
 ## 5. Scan QR
 
-Browser bakal minta login (user/password dari `.env`), lalu munculkan
-WhatsApp Web dengan QR.
+Buka URL-nya. Langsung muncul WhatsApp Web dengan QR — nggak ada prompt login.
 
 Di HP: WhatsApp → Setelan → Perangkat tertaut → Tautkan perangkat → scan.
 
-Selesai. Tunggu sync chat, grup, dan komunitas. Bisa makan 1–3 menit
-tergantung jumlah chat.
+Tunggu sync chat, grup, dan komunitas; 1–3 menit tergantung jumlah chat.
 
 Cek sesi kesimpen:
 
 ```bash
-sudo docker compose restart
+docker compose restart
 # tunggu 60 detik, refresh browser — harusnya nggak minta QR lagi
 ```
 
+## 6. Kecepatan scroll
+
+Scroll di sesi stream jauh lebih cepat dari lokal. Penyebabnya di client
+Selkies: tiap wheel event diterjemahkan jadi scroll notch 1:1 tanpa pengali,
+jadi satu klik roda yang di lokal mindahin tiga baris di sini mindahin satu
+layar. Trackpad lebih parah karena delta kecil menumpuk jadi notch penuh.
+
+`selkies-patch/` menambal dua titik emisi notch dan jalur finger-scroll
+(Wayland) supaya tiap delta dikali faktor. Faktornya dibaca dari query string:
+
+```
+https://wa.lebihbaik.eu.cc/?scroll=0.5
+```
+
+| `?scroll=` | Efek | Pas buat |
+|---|---|---|
+| `1` | perilaku asli, cepat | — |
+| `0.5` | 2 klik = 1 notch (default) | roda mouse biasa |
+| `0.35` | 3 klik = 1 notch | masih kerasa cepat |
+| `0.25` | 4 klik = 1 notch | trackpad presisi |
+| `2` | 2× lebih cepat | scroll jauh |
+
+Dibatasi 0.05–3. Default 0.5 kalau parameter nggak ada. Sisa pembagian
+disimpan di accumulator, jadi klik tidak ada yang hilang: 10 klik di 0.5
+menghasilkan tepat 5 notch, bukan 0 lalu lompat.
+
+Yang **tidak** diubah: kecepatan gerak pointer (mouse move) dan zoom
+(`Ctrl`+wheel). Kalau pointer-nya juga kelamaan, itu slider **Trackpad speed**
+di sidebar Selkies, bukan patch ini.
+
+Tiga hal yang bikin patch ini gampang rusak, semuanya sudah ditangani
+`build.sh`:
+
+1. `index.html` di-stamp `?v=<hash>`. Tanpa itu Cloudflare masih nyajiin
+   `selkies-core.js` lama dari edge cache-nya selama 4 jam — revalidasi ke
+   origin nggak dilakukan sebelum TTL habis.
+2. Mount-nya ke `/usr/share/selkies/selkies-dashboard/`, **bukan** ke
+   `/usr/share/selkies/web/`. `init-nginx` menghapus `web/` lalu menyalin ulang
+   dari `selkies-dashboard` tiap boot; mount di `web/` hilang sebelum sempat
+   diserve, dan hasilnya halaman 403 "directory index forbidden".
+3. `index.html` ikut digenerate ulang tiap build karena dia nunjuk asset
+   ber-hash (`assets/index-<hash>.js`). Nyalin `index.html` lama ke image baru
+   = halaman putih.
+
+Sesudah `docker compose pull`, **wajib** `./selkies-patch/build.sh` lagi.
+
+## 7. File: download dan upload
+
+File yang lu download dari WA Web mendarat di disk VPS, di
+`/config/Downloads` (= `./config/Downloads` di host). Panel **Files** di
+sidebar Selkies nge-browse folder itu:
+
+- **Download ke laptop** — buka panel Files, klik file, tombol download.
+- **Upload dari laptop** — drag file ke panel Files, dia masuk
+  `/config/Downloads`, lalu di dialog attach WA Web buka folder yang sama.
+
+`FILE_MANAGER_PATH` diset ke `/config/Downloads` karena default image-nya
+`~/Desktop`, dan Chromium nggak pernah nulis ke situ.
+
 ## Yang perlu lu tahu
 
-**Sesi hidup di `./config`.** Itu profil Chromium. Kalau volume ini dihapus,
-scan QR ulang. Backup:
+**Sesi hidup di `./config`.** Itu profil Chromium. Volume ini dihapus = scan QR
+ulang. Backup:
 
 ```bash
-sudo tar czf ~/wa-config-$(date +%F).tar.gz -C /opt/wa-web config
+tar czf ~/wa-config-$(date +%F).tar.gz -C /home/uchita/wa-web-vps config
 ```
 
 **Batas 4 perangkat tertaut.** VPS ini makan satu slot dari kuota WhatsApp lu.
 
-**HP harus sesekali online.** Multi-device jalan tanpa HP sampai ~14 hari,
+**HP harus sesekali online.** Multi-device jalan tanpa HP sampai ~14 hari;
 lewat itu perangkat tertaut putus dan perlu scan ulang.
-
-**File yang lu download dari WA Web masuk ke disk VPS**, bukan laptop. Kalau
-butuh, ambil lewat `scp`. Upload dari laptop ke WA Web jalan normal lewat
-panel file di sidebar Selkies.
 
 **Notifikasi** cuma muncul kalau tab kebuka. Biarin di workspace lain.
 
 **Suara** — voice note keputar di laptop, tapi klik ikon speaker di sidebar
 Selkies sekali buat ngasih izin audio ke tab.
 
-**Update image:**
-
-```bash
-cd /opt/wa-web
-sudo docker compose pull && sudo docker compose up -d
-```
-
-Profil Chromium nggak kesentuh, sesi WhatsApp aman.
-
 ## Kalau bermasalah
 
-**Layar hitam, sidebar jalan.** WebSocket upgrade nggak lewat. Di Caddy harus
-ada `flush_interval -1` dan timeout 1 jam. Di nginx: header `Upgrade`/`Connection`
-plus `proxy_buffering off`.
+**Halaman 403 "directory index of /usr/share/selkies/web/ is forbidden".**
+Ada yang nge-mount file ke dalam `/usr/share/selkies/web/`. `init-nginx`
+melakukan `rm -Rf` di folder itu tiap boot; `rm` gagal karena mount-nya nggak
+bisa di-unlink, folder nggak jadi terhapus, lalu `cp -a` menaruh
+`selkies-dashboard/` di dalamnya. Mount ke `selkies-dashboard/`, bukan `web/`.
 
-**Halaman nggak kebuka sama sekali.** Cek container: `docker logs wa-web`.
-Kalau ada `Restarting`, biasanya RAM habis — pastikan swap aktif:
-`free -h` harus nunjukin baris Swap > 0.
+**Scroll masih cepat / patch nggak kepakai.** Cek yang diserve, bukan yang ada
+di disk:
 
-**Login prompt muncul terus.** Password di `.env` mengandung karakter aneh.
-Ganti jadi huruf+angka, lalu `docker compose up -d --force-recreate`.
+```bash
+curl -s https://wa.lebihbaik.eu.cc/ | grep -o 'selkies-core[^"]*'
+curl -s "https://wa.lebihbaik.eu.cc/selkies-core.js?v=<hash>" | grep -c _scrollScale
+```
 
-**Berat / delay.** Cek beban VPS: `docker stats wa-web`. Kalau CPU nyentuh
-100% terus, VPS-nya kurang vCPU, atau koneksi lu yang lambat — stream butuh
-0,5–3 Mbps.
+Kalau `?v=`-nya beda dari hash di `selkies-patch/`, `index.html` di browser
+masih versi lama — hard reload. Kalau file tanpa `?v=` yang balik dari cache,
+itu edge cache Cloudflare; jangan hapus parameternya.
 
-**Layar hitam tapi semua hijau.** Ini bug Wayland di baseimage. Tambahkan ke
+**Layar hitam, sidebar jalan.** WebSocket upgrade nggak lewat. Cloudflare Tunnel
+sudah handle upgrade; kalau pakai reverse proxy lain, `Upgrade`/`Connection`
+plus `proxy_buffering off` dan timeout 1 jam.
+
+**Layar hitam tapi semua hijau.** Bug Wayland di baseimage. Tambahkan ke
 `environment`:
 
 ```yaml
@@ -186,9 +290,25 @@ Ganti jadi huruf+angka, lalu `docker compose up -d --force-recreate`.
 
 lalu `docker compose up -d --force-recreate`.
 
+**Berat / delay.** `docker stats wa-web`. Kalau CPU nyentuh 100% terus, cek
+proses lain di VPS yang makan core (`ps aux --sort=-%cpu | head`); di 2 vCPU,
+satu container tetangga aja udah bikin stream nge-frame. Stream butuh
+0,5–3 Mbps.
+
+**Container `Restarting`.** Biasanya RAM habis. `free -h` harus nunjukin baris
+Swap > 0.
+
 ## Keamanan
 
-Image ini ngasih desktop penuh plus terminal dengan sudo tanpa password.
-Siapa pun yang bisa buka UI-nya, dia punya root di VPS itu. Makanya port 3000
-di-bind ke loopback, bukan `0.0.0.0`. Jangan pernah ubah jadi `3000:3000`
-polos, dan jangan buka port itu di firewall.
+Image ini kasih desktop penuh plus terminal dengan sudo tanpa password. Siapa
+pun yang bisa buka UI-nya, dia punya root di VPS ini. Itu diterima di sini:
+akses lewat URL, tanpa login, sesuai permintaan.
+
+Konsekuensinya, konsekuensi nyata:
+
+- Jangan pernah ubah port jadi `3000:3000` polos. Pemetaan sekarang
+  `127.0.0.1:3000` dan `10.77.44.1:3001`.
+- URL-nya jangan ditempel di tempat publik. Nggak ada rate limit, nggak ada
+  lockout.
+- `cloudflared` jalan sebagai `uchita`, jadi proses tunnel sendiri bukan root —
+  tapi yang masuk lewat situ tetap dapat root di dalam container.

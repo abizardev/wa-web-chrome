@@ -3,7 +3,9 @@
 # Jalankan sebagai root:  sudo bash bootstrap.sh
 set -euo pipefail
 
-APP_DIR=/opt/wa-web
+# Direktori script ini sendiri, bukan path hardcode: repo ini di-deploy ke
+# lokasi yang beda-beda (di VPS ini /home/uchita/wa-web-vps).
+APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SWAP_FILE=/swapfile
 SWAP_GB=2
 
@@ -44,11 +46,14 @@ fi
 echo "vm.swappiness=10" > /etc/sysctl.d/99-wa-swappiness.conf
 sysctl -q -p /etc/sysctl.d/99-wa-swappiness.conf
 
+# Config dibuat sebagai pemilik sebenarnya, bukan root: Chromium di container
+# jalan sebagai PUID/PGID dan harus bisa nulis profilnya.
+OWNER="${SUDO_UID:-1000}:${SUDO_GID:-1000}"
 mkdir -p "$APP_DIR/config"
-chown -R 1000:1000 "$APP_DIR/config"
+chown -R "$OWNER" "$APP_DIR/config"
 
 echo
 echo "prasyarat beres. selanjutnya:"
-echo "  cp docker-compose.yml .env.example $APP_DIR/"
-echo "  cd $APP_DIR && cp .env.example .env && nano .env"
-echo "  docker compose up -d"
+echo "  cd $APP_DIR"
+echo "  cp .env.example .env && nano .env      # PUID/PGID/WG_IP"
+echo "  ./selkies-patch/build.sh               # generate client + up -d"

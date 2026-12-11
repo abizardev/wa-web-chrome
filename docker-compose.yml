@@ -21,6 +21,18 @@ services:
     volumes:
       # Profil Chromium + sesi WhatsApp. Hilang = scan QR ulang.
       - ./config:/config
+      # Client Selkies yang sudah dipatch: tiap wheel event dikali faktor dari
+      # ?scroll=<n> di URL (default 0.5). Tanpa ini scroll jauh lebih cepat
+      # dari lokal karena wheel diterjemahkan jadi notch 1:1.
+      # Dipasang di selkies-dashboard, BUKAN di selkies/web: init-nginx
+      # menghapus /usr/share/selkies/web lalu menyalin ulang dari
+      # /usr/share/selkies/selkies-dashboard tiap boot, jadi mount di web/
+      # hilang sebelum sempat diserve.
+      # index.html ikut dipasang karena di situ src selkies-core.js diberi
+      # ?v=<hash>: tanpa itu Cloudflare dan browser tetap menyajikan file lama.
+      # Keduanya diregenerasi oleh selkies-patch/build.sh, bukan diedit manual.
+      - ./selkies-patch/selkies-core.js:/usr/share/selkies/selkies-dashboard/selkies-core.js:ro
+      - ./selkies-patch/index.html:/usr/share/selkies/selkies-dashboard/index.html:ro
     ports:
       # Loopback: akses lewat SSH tunnel, localhost = secure context.
       - "127.0.0.1:3000:3000"
