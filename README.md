@@ -237,6 +237,65 @@ sidebar Selkies nge-browse folder itu:
 `FILE_MANAGER_PATH` diset ke `/config/Downloads` karena default image-nya
 `~/Desktop`, dan Chromium nggak pernah nulis ke situ.
 
+## 8. Hidup sendiri setelah reboot
+
+Mesin ini sering di-stop lalu dinyalakan lagi. Nggak ada yang perlu dijalankan
+manual setelah boot — tiap hostname di tunnel punya unit systemd atau container
+yang `enabled`.
+
+| Hostname | Port | Layanan | Pemilik |
+|---|---|---|---|
+| `wa.lebihbaik.eu.cc` | 3000 | Chromium + WA Web | container `wa-web` (compose) |
+| `code.` / `vscode.` | 8080 | code-server | `code-server@uchita.service` |
+| `oc.` / `opencode3.` | 4096 | OpenCode serve | `opencode-serve.service` |
+| `android-wox7o.` | 8000 | ws-scrcpy + redroid | `ws-scrcpy.service` + container `redroid14` |
+| `freepi.` | 8787 | FreePi bridge | `freepi-bridge.service` (user unit) |
+
+Empat hal yang bikin itu jalan:
+
+1. **Docker enabled, container `restart: always`.** `unless-stopped` cukup buat
+   reboot biasa, tapi `always` juga menghidupkan container yang sempat
+   di-`docker stop` manual — cocok buat mesin yang dimatikan mendadak.
+2. **Docker diurutkan setelah wg0.** Container `wa-web` mem-bind
+   `10.77.44.1:3001`; alamat itu baru ada setelah `doppel-wg0.service` bikin
+   interface `wg0`. Drop-in
+   `/etc/systemd/system/docker.service.d/10-after-wg0.conf` memaksa urutannya.
+3. **Linger aktif untuk `uchita`** (`loginctl show-user uchita --property=Linger`
+   → `yes`). Tanpa itu `freepi-bridge` (user unit, `WantedBy=default.target`)
+   nggak ikut start kalau nggak ada yang login.
+4. **`wa-stack-check.service`** jaga-jaga. Oneshot setelah boot, jalan maksimal
+   180 detik: cek empat unit, dua container, lima port, dan `10.77.44.1`.
+   Yang mati dicoba dihidupkan sekali, lalu dilaporkan.
+
+Cek hasil boot terakhir:
+
+```bash
+journalctl -u wa-stack-check -b --no-pager | tail -5
+cat /var/log/wa-stack-check.log | tail -5
+systemctl --failed
+```
+
+Normalnya cuma satu baris `OK: semua layanan hidup`. Kalau ada yang masih mati,
+namanya disebut, dan `systemctl --failed` nunjukin unitnya.
+
+Verifikasi manual seluruh stack (semua harus 200, kecuali `code`/`vscode` 302 ke
+halaman login):
+
+```bash
+for h in freepi wa code vscode oc opencode3 android-wox7o; do
+  printf '%-18s ' "$h"; curl -s -o /dev/null -m 15 -w '%{http_code}\n' "https://$h.lebihbaik.eu.cc/"
+done
+```
+
+IP publik VPS boleh ganti tiap stop/start; tunnel-nya keluar dari sisi mesin, jadi
+nggak ada yang perlu di-update. Yang perlu dicek cuma kalau ada yang mengakses
+`35.86.229.85` langsung — itu bukan jalur yang dipakai.
+
+Catatan host: baris `binder /dev/binderfs binder defaults 0 0` di `/etc/fstab`
+sudah dihapus. Kernel AWS nggak kenal filesystem `binder`, jadi baris itu bikin
+`dev-binderfs.mount` gagal tiap boot dan bisa menahan boot sampai 90 detik.
+Container `redroid14` mount binderfs sendiri di dalam namespacenya.
+
 ## Yang perlu lu tahu
 
 **Sesi hidup di `./config`.** Itu profil Chromium. Volume ini dihapus = scan QR
